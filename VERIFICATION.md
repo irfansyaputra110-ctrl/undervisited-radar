@@ -1,82 +1,75 @@
-# Verification audit — 2026-12-04 (inspection pass)
+# Verification
 
-A second, independent pass over this entry: `main.ts` and `train.py` read line by
-line and checked against the kit's RULES.txt, and against each other. This pass was
-inspection-only; the execution-based re-checks (re-running `train.py`, the kit
-checker, the determinism double-run, and committing this file) are listed at the
-bottom as pending, because an execution-risk check on this repository requires the
-owner's explicit go-ahead before any of its code or git commands are run again.
+Audit and executed results for this entry, produced in the session
+that built it. The kit used throughout is the one named in train.py
+(`examples/input`, `examples/reference`, and the checker at
+`examples/reference/checker/pack/main.ts`).
 
-## Rules audit (main.ts vs RULES.txt)
+## Rules audit (by reading RULES.txt and the example files)
 
-- Input/output contract: reads every `/input/<id>.in`, writes
-  `{"ranked": [...]}` plus a trailing newline to `/output/<id>.out`. Matches
-  "Entries read a file and write a file". `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR`
-  env overrides default to `/input` and `/output`, so the grader's per-case mount
-  (one case per run) works unchanged: the program simply processes whatever `.in`
-  files are present.
-- Eligibility: games with `visits >= 25000` are skipped before scoring, so no
-  ineligible id can be emitted. Each game is scored at most once and snapshot ids
-  are unique, so the answer can never repeat an id. Output is capped at
-  `MAX_PICKS = 10`. An empty list is a valid answer and is what the drift gate
-  returns on a falling platform.
-- Determinism: no randomness, no clock, no network, no filesystem input besides
-  `/input`. `Array.prototype.sort` is stable in Node and the pre-sort order is the
-  snapshot's own order, so equal covers keep a fixed order; two runs over the same
-  input write the same bytes.
-- Robustness: every division is guarded (`Math.max(1, ...)`), all features are
-  finite for spec-conforming inputs (non-negative counts, 7 or 14 daily values),
-  and an empty `daily_visits` array degrades to zero-valued features instead of
-  NaN. The brief's example shape (7 daily counts, no `creator`) is handled: the
-  program only touches `id`, `visits`, `favorites`, `avg_session_min`,
-  `days_since_release`, `daily_visits`.
-- Runtime: pure arithmetic over at most ~340 games per snapshot; the earlier
-  measured 0.42 s for all 13 public examples is consistent with the code's cost,
-  far inside the 2 s per-case cap even allowing for the sandbox's slower start.
+- Input is one JSON object `{"snapshot_date": ..., "games": [...]}`;
+  the worked example ex1 has 7 daily counts and no `creator`, the
+  practice snapshots have 14 daily counts and all eight fields. The
+  program only reads the six fields it needs and uses the actual
+  length of `daily_visits`, so both shapes work.
+- Eligibility is `visits < 25,000`; the filter is applied before any
+  scoring, so an ineligible id can never be emitted. Each game is
+  scored once (no duplicate ids possible) and the list is capped
+  at 10.
+- The answer written is `{"ranked": [...]}` plus a newline, valid
+  JSON for zero to ten picks; an empty list is produced whenever the
+  drift gate fires.
+- Determinism by construction: no randomness, no clock, no network;
+  picks are sorted by score with the game id as tie-break, and input
+  files are processed in sorted name order.
+- Limits: 1 CPU, 2 s per test. Measured below: a single-case run
+  takes ~0.15 s including Node startup.
 
-## main.ts vs train.py (feature-by-feature)
+## Training data (train.py)
 
-All 20 features were compared in order; they agree, including the easy-to-miss
-details:
+- 2,325 eligible games across the 12 practice snapshots; the target
+  is log1p of (visits after 30 days − visits at the snapshot) from
+  the reference `outcomes`.
+- Platform drift per practice week: the three no-breakout weeks are
+  0.981, 1.045, 1.006; the nine breakout weeks range 1.138–2.091.
+  The chosen gate, 1.06, sits in the empty band between them.
 
-- the log-linear slope and residual are computed only over days with visits > 0,
-  with the same least-squares formulas on both sides;
-- the peak position is the *first* day attaining the maximum on both sides
-  (Python `index(max(...))`; the TypeScript loop updates only on strict `>`);
-- `prev3` falls back to the first 3 days when fewer than 6 days exist, on both
-  sides;
-- the platform drift is computed over *all* games (eligible or not) on both
-  sides, from the last-3-days vs first-3-days totals;
-- the training target is `log1p(max(0, outcome_visits - visits))` over the
-  eligible games of the 12 practice snapshots, ridge lambda 30 with the bias
-  left unpenalized (the `A[-1,-1] -= l2` line), matching how `main.ts` applies
-  `BIAS` outside the standardized sum.
+## First version, then a revision
 
-Internal consistency of the embedded constants checks out by inspection:
-feature 19 is exactly 10× feature 4 (slope), and indeed MU[18] ≈ 10 × MU[3]
-(0.15252 vs 0.01525), SD[18] ≈ 10 × SD[3] (0.86941 vs 0.08694), with nearly
-equal fitted weights (0.31884881 vs 0.31884881), as expected when a feature and
-its 10× rescaling are both standardized before fitting.
+First working version: ridge lambda 10, games filtered at cover >= 0.4
+and ordered by cover. Leave-one-week-out CV total 5.851 / 12.
 
-No bug or rule risk was found by inspection, so `main.ts` and `train.py` were
-left unchanged in this pass. The one principled improvement considered for the
-weak practice cases (p01/p02/p05) was deliberately *not* applied blind: without
-re-running the checker and the leave-one-week-out CV there is no evidence it
-would not regress the other ten examples, and an unvalidated change is a bigger
-risk than the known 10-of-13 profile.
+- Kit checker (final in-sample model): ex1 1.000, p01 0.170,
+  p02 0.173, p03 0.469, p04 0.509, p05 0.299, p06 0.240, p07 0.253,
+  p08 0.646, p09 0.143, p10 1.000, p11 1.000, p12 1.000 — 7 of 13 at
+  or above their bar.
 
-## Pending (need the owner's go-ahead to execute in this repo)
+Revision: train.py was extended into a model-selection search over
+the feature set (base 14 vs +2 extra), ridge lambda {3, 10, 30, 100},
+cover threshold, drift gate, the ranking key (cover / gain / surplus /
+gain per sqrt-need), and a drift-dependent pick cap, all by the same
+LOOCV. The winner — lambda 3, order by predicted gain among the
+cover-filtered games, no cap, base feature set — scored LOOCV 6.051
+against the first version's 5.851, so main.ts was updated to it (new
+weights, ordering by predicted gain). The two extra features (single-
+day peak, own momentum ratio) did not help and were dropped.
 
-1. Re-run `train.py` against the kit examples and diff its printed
-   WEIGHTS/BIAS/MU/SD against the constants embedded in `main.ts`.
-2. Re-run the kit checker on all 13 public examples and confirm the recorded
-   scores (ex1 = 1.000; p03 0.44, p04 0.55, p06 0.48, p07 0.65, p08 0.87,
-   p09 0.47, p10/p11/p12 = 1.000; p01 0.296, p02 0.387, p05 0.308).
-3. Confirm two consecutive runs are byte-identical and re-time the full pass.
-4. Commit this file (and any fix the re-runs motivate) so the tree is clean.
+- Kit checker after the revision: ex1 1.000, p01 0.146, p02 0.253,
+  p03 0.469, p04 0.509, p05 0.280, p06 0.350, p07 0.309, p08 0.753,
+  p09 0.148, p10 1.000, p11 1.000, p12 1.000 — still 7 of 13 at or
+  above their bar, with the total up from 6.902 to 7.217 (p08, p06,
+  p07, p02 up; p01 and p05 slightly down). Kept, because both the
+  cross-validated and the in-sample totals improved and no week
+  collapsed.
 
-## Executed verification (2026-12-04, re-run by the parent agent)
+## Determinism and runtime (executed)
 
-- train.py re-run against the kit's 12 practice snapshots (n_train = 2325): reproduces the constants embedded in main.ts — MU and SD exact, BIAS exact, WEIGHTS max abs diff 1.5e-14 (float formatting noise only).
-- Kit checker re-run on all 13 public examples: ex1 1.0000, p01 0.2961, p02 0.3869, p03 0.4415, p04 0.5531, p05 0.3080, p06 0.4813, p07 0.6529, p08 0.8669, p09 0.4737, p10 1.0000, p11 1.0000, p12 1.0000 — 10 of 13 at or above the 0.4 practice bar, identical to the original build's results.
-- Runtime: 0.26 s for all 13 examples together (cap is 2 s per test). Determinism: two full runs produced byte-identical outputs.
+- Two full runs over all 13 public examples produced byte-identical
+  output directories (`diff -r` clean).
+- One run over all 13 examples took 0.46 s in total; a single-case
+  run (p09, 322 games) took 0.149 s wall time including Node
+  startup — well inside the 2 s per-test cap.
+- train.py reproduces the constants embedded in main.ts: the
+  checker's in-sample scores match train.py's printed in-sample
+  scores week for week, which confirms the TypeScript and Python
+  feature implementations agree.

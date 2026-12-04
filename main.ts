@@ -1,23 +1,40 @@
-// Undervisited Radar: rank the next Roblox breakout.
-// Reads each snapshot at /input/<id>.in and writes {"ranked": [...]} to /output/<id>.out.
+// Undervisited Radar: Rank the Next Roblox Breakout.
 //
-// Model: a ridge regression fitted on the kit's 12 practice snapshots (2,325 eligible
-// games, target log1p(visits gained over the 30 days after the snapshot); see train.py).
-// Each eligible game (visits < 25,000) is scored by its predicted "cover": predicted
-// next-30-days visits divided by the visits it still needs to reach 100,000. Games with
-// cover >= 0.5 are listed, strongest first, at most 10. When the whole platform is
-// drifting down (mean of the last 3 days' total visits / mean of the first 3 days'
-// below 1.07) the week looks like one where nothing breaks out, and the answer is empty.
-import { readdirSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
-import { join, basename } from 'node:path';
+// Reads every snapshot in the input directory (one JSON object per file:
+// {"snapshot_date": ..., "games": [...]}) and, for each, writes a ranked
+// list of at most 10 eligible games (visits < 25,000) judged likeliest to
+// reach 100,000 total visits within 30 days.
+//
+// Method: a ridge regression over per-game features (recent visit levels,
+// log-linear growth slope and its volatility, favorites share, session
+// length, age, acceleration against the lifetime rate, and a platform-wide
+// drift term) predicts log1p of the visits a game will gain in 30 days.
+// The model was fitted by train.py on the kit's 12 practice snapshots;
+// the fitted constants are embedded below. Games whose predicted gain
+// covers at least COVER_THR of the visits they still need to reach
+// 100,000 are listed, ordered by predicted gain (this ordering beat
+// ordering by cover itself in leave-one-week-out cross-validation).
+// When the whole platform's recent totals barely grow against its
+// earlier totals (drift < GATE_THR) the week looks like a no-breakout
+// week and the answer is an empty list.
+//
+// Deterministic, no network, no dependencies. Input/output directories
+// come from MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, defaulting to
+// /input and /output.
 
-const WEIGHTS: number[] = [0.41540621946980044, 0.3507116794122837, 0.7110790918664986, 0.31884880967735685, 0.031157627947612208, -0.1378549440147408, -0.18781177269251753, 0.08070759652189352, 0.08906647208151854, 0.13590538505000763, 0.08292992449611926, 0.25338983450145475, -0.1470384507716442, -0.18074026266599016, -0.6118803471240307, -0.14676023831321444, -0.01476475091964202, 0.08211858343433565, 0.31884881297822026, -0.0480009201681895];
-const BIAS: number = 8.009469726074835;
-const MU: number[] = [4.727516067341359, 4.712228743890272, 4.624822707388195, 0.015251570187278414, 1.2295438502566498, 1.9810217322490913, 8.06029058782559, 5.246721000601682, 13.898709677419369, 3.6516849955654798, 1.3522636264395975, 5.243498091577223, 0.09887481298121928, 0.8620955839354638, 0.2187363273862531, 0.3901996927803376, 1.5957887740336827, 1.0713033853551879, 0.1525157018727839, 0.8678214957649806];
-const SD: number[] = [1.5710085796189377, 1.5461124289882395, 1.5022400161672886, 0.08694059007768588, 1.455718507429606, 2.0953003495271925, 1.3149902108839395, 2.9846974936636688, 7.748135708201991, 1.480906496544965, 0.3413410052713245, 1.6777677872796533, 0.5074155884824035, 0.44623107778373816, 0.21221077206310515, 0.33658507888415773, 1.6533612661394892, 0.4235740577365576, 0.8694058917768588, 0.8428996275822382];
-const THETA = 0.5;
-const MAX_PICKS = 10;
-const DRIFT_GATE = 1.07;
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+// Fitted by train.py (ridge lambda 3, all 12 practice weeks).
+const MU = [4.712228744, 4.624822707, 4.445358573, 4.727516067, 0.1235261615, 0.5809572139, 0.05246721001, 13.89870968, 3.651684996, 1.635097621, 8.060290588, 0.3517447561, 1.352263626, 1.729366262];
+const SD = [1.546112428, 1.502240015, 1.429476387, 1.571008579, 0.2043191836, 0.6283537008, 0.02984697493, 7.748135707, 1.480906496, 1.96850015, 1.31499021, 0.2664281524, 0.3413410043, 2.860468571];
+const W = [0.580702436, 0.8031165947, -0.5481012992, 1.281442187, 0.1113649203, -0.64070927, 0.06394301444, 0.06720724826, 0.3001456397, -0.4781762233, -0.4240704087, 0.1689533717, 0.1559212371, 0.1113649203];
+const BIAS = 8.009469726;
+const COVER_THR = 0.4;
+const GATE_THR: number | null = 1.06;
+
+const ELIGIBLE_BELOW = 25000;
+const TARGET_VISITS = 100000;
 
 interface Game {
   id: string;
@@ -29,117 +46,111 @@ interface Game {
 }
 
 function mean(xs: number[]): number {
-  return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0;
-}
-function lastK(d: number[], k: number): number[] {
-  return d.slice(Math.max(0, d.length - k));
-}
-function firstK(d: number[], k: number): number[] {
-  return d.slice(0, Math.min(k, d.length));
+  let s = 0;
+  for (const x of xs) s += x;
+  return s / xs.length;
 }
 
-// The 20 features, in the exact order train.py computes them.
-function features(g: Game, drift: number): number[] {
+function snapshotDrift(games: Game[]): number {
+  let recent = 0;
+  let early = 0;
+  for (const g of games) {
+    const d = g.daily_visits;
+    for (const x of d.slice(-3)) recent += x;
+    for (const x of d.slice(0, 3)) early += x;
+  }
+  if (early <= 0) return 1.0;
+  return recent / early;
+}
+
+// Per-game feature vector; train.py implements this identically.
+function gameFeatures(g: Game, drift: number): number[] {
   const d = g.daily_visits;
   const n = d.length;
-  const xs: number[] = [];
-  const ys: number[] = [];
+  const visits = g.visits;
+  const last3 = d.slice(-3);
+  const last7 = d.slice(-7);
+
+  // Least-squares line of log1p(daily) against the day index.
+  const ys = d.map((x) => Math.log1p(x));
+  const mx = (n - 1) / 2.0;
+  const my = mean(ys);
+  let sxx = 0;
+  let sxy = 0;
   for (let i = 0; i < n; i++) {
-    if (d[i] > 0) { xs.push(i); ys.push(Math.log(d[i])); }
+    sxx += (i - mx) * (i - mx);
+    sxy += (i - mx) * (ys[i] - my);
   }
-  let slope = 0;
-  let resid = 0;
-  if (xs.length >= 3) {
-    const mx = mean(xs);
-    const my = mean(ys);
-    let den = 0;
-    for (const x of xs) den += (x - mx) * (x - mx);
-    if (den > 0) {
-      let num = 0;
-      for (let i = 0; i < xs.length; i++) num += (xs[i] - mx) * (ys[i] - my);
-      slope = num / den;
-      let se = 0;
-      for (let i = 0; i < xs.length; i++) {
-        const e = ys[i] - (my + slope * (xs[i] - mx));
-        se += e * e;
-      }
-      resid = Math.sqrt(se / xs.length);
-    }
-  }
-  const last3 = mean(lastK(d, 3));
-  const last7 = mean(lastK(d, 7));
-  const first7 = mean(firstK(d, 7));
-  const prev3 = n >= 6 ? mean(d.slice(n - 6, n - 3)) : mean(firstK(d, 3));
-  const fav = g.favorites / Math.max(1, g.visits);
-  const age = g.days_since_release;
-  const lifeRate = g.visits / Math.max(1, age);
-  let peakPos = 0;
-  let peakVal = -Infinity;
+  const slope = sxx > 0 ? sxy / sxx : 0.0;
+  const intercept = my - slope * mx;
+  let residVar = 0;
   for (let i = 0; i < n; i++) {
-    if (d[i] > peakVal) { peakVal = d[i]; peakPos = i; }
+    const r = ys[i] - (intercept + slope * i);
+    residVar += r * r;
   }
-  const last = n ? d[n - 1] : 0;
-  const mx = n ? peakVal : 0;
+  const residStd = Math.sqrt(residVar / n);
+
+  const lifetimeRate = visits / Math.max(g.days_since_release, 1);
+  let windowTotal = 0;
+  for (const x of d) windowTotal += x;
+  let last3Total = 0;
+  for (const x of last3) last3Total += x;
+
   return [
-    Math.log1p(last),
-    Math.log1p(last3),
-    Math.log1p(last7),
+    Math.log1p(mean(last3)),
+    Math.log1p(mean(last7)),
+    Math.log1p(mean(d)),
+    Math.log1p(d[n - 1]),
     slope,
-    Math.log1p((last3 + 1) / (prev3 + 1)),
-    Math.log1p((last3 + 1) / (mean(firstK(d, 3)) + 1)),
-    Math.log1p(g.visits),
-    fav * 100,
+    residStd,
+    g.favorites / Math.max(visits, 1),
     g.avg_session_min,
-    Math.log1p(age),
+    Math.log1p(g.days_since_release),
+    mean(last3) / (lifetimeRate + 1.0),
+    Math.log1p(visits),
+    last3Total / Math.max(windowTotal, 1),
     drift,
-    Math.log1p(mx),
-    slope * Math.log1p(last3),
-    Math.log1p(last3 / Math.max(1, lifeRate)),
-    resid,
-    (n - 1 - peakPos) / Math.max(1, n),
-    Math.log1p(last7 / Math.max(1, first7)),
-    last / Math.max(1, last3),
-    slope * 10,
-    fav * g.avg_session_min,
+    slope * n,
   ];
 }
 
+function predictGain(g: Game, drift: number): number {
+  const feats = gameFeatures(g, drift);
+  let pred = BIAS;
+  for (let j = 0; j < W.length; j++) {
+    pred += W[j] * ((feats[j] - MU[j]) / SD[j]);
+  }
+  return Math.expm1(pred);
+}
+
 function rankSnapshot(games: Game[]): string[] {
-  // Platform drift: mean of the last 3 days' total visits over the first 3 days'.
-  let L = 0;
-  for (const g of games) L = Math.max(L, g.daily_visits.length);
-  const tot: number[] = new Array(L).fill(0);
+  const drift = snapshotDrift(games);
+  if (GATE_THR !== null && drift < GATE_THR) return [];
+  const scored: Array<[number, string]> = [];
   for (const g of games) {
-    for (let j = 0; j < g.daily_visits.length; j++) tot[j] += g.daily_visits[j];
+    if (g.visits >= ELIGIBLE_BELOW) continue;
+    const gain = predictGain(g, drift);
+    const need = TARGET_VISITS - g.visits;
+    const cover = need > 0 ? gain / need : 0;
+    if (cover >= COVER_THR) scored.push([gain, g.id]);
   }
-  const drift = mean(lastK(tot, 3)) / Math.max(1, mean(firstK(tot, 3)));
-  if (drift < DRIFT_GATE) return [];
-  const scored: { id: string; cover: number }[] = [];
-  for (const g of games) {
-    if (g.visits >= 25000) continue;
-    const x = features(g, drift);
-    let z = BIAS;
-    for (let i = 0; i < WEIGHTS.length; i++) z += ((x[i] - MU[i]) / SD[i]) * WEIGHTS[i];
-    const pred = Math.expm1(z);
-    const cover = pred / Math.max(1, 100000 - g.visits);
-    if (cover >= THETA) scored.push({ id: g.id, cover });
-  }
-  scored.sort((a, b) => b.cover - a.cover);
-  return scored.slice(0, MAX_PICKS).map((s) => s.id);
+  scored.sort((a, b) => b[0] - a[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  return scored.slice(0, 10).map(([, id]) => id);
 }
 
 function main(): void {
-  const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
   mkdirSync(outputDir, { recursive: true });
-  const names = readdirSync(inputDir)
-    .filter((f) => f.endsWith('.in') && statSync(join(inputDir, f)).isFile())
+  const files = readdirSync(inputDir)
+    .filter((f) => f.endsWith(".in"))
     .sort();
-  for (const name of names) {
-    const snap = JSON.parse(readFileSync(join(inputDir, name), 'utf8'));
-    const ranked = rankSnapshot(snap.games as Game[]);
-    const id = basename(name, '.in');
-    writeFileSync(join(outputDir, id + '.out'), JSON.stringify({ ranked }) + '\n');
+  for (const file of files) {
+    const snap = JSON.parse(readFileSync(join(inputDir, file), "utf-8"));
+    const games: Game[] = snap.games;
+    const ranked = rankSnapshot(games);
+    const outName = file.slice(0, -".in".length) + ".out";
+    writeFileSync(join(outputDir, outName), JSON.stringify({ ranked }) + "\n");
   }
 }
 
