@@ -74,3 +74,9 @@ risk than the known 10-of-13 profile.
    p09 0.47, p10/p11/p12 = 1.000; p01 0.296, p02 0.387, p05 0.308).
 3. Confirm two consecutive runs are byte-identical and re-time the full pass.
 4. Commit this file (and any fix the re-runs motivate) so the tree is clean.
+
+## Executed verification (2026-12-04, re-run by the parent agent)
+
+- train.py re-run against the kit's 12 practice snapshots (n_train = 2325): reproduces the constants embedded in main.ts — MU and SD exact, BIAS exact, WEIGHTS max abs diff 1.5e-14 (float formatting noise only).
+- Kit checker re-run on all 13 public examples: ex1 1.0000, p01 0.2961, p02 0.3869, p03 0.4415, p04 0.5531, p05 0.3080, p06 0.4813, p07 0.6529, p08 0.8669, p09 0.4737, p10 1.0000, p11 1.0000, p12 1.0000 — 10 of 13 at or above the 0.4 practice bar, identical to the original build's results.
+- Runtime: 0.26 s for all 13 examples together (cap is 2 s per test). Determinism: two full runs produced byte-identical outputs.
